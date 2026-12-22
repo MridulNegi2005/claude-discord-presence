@@ -145,7 +145,7 @@ export const register: Register = (on, options) => {
     await $.fs.write(privateFile(), hide ? 'on' : 'off')
     return {
       text: hide
-        ? 'This chat is private. Discord shows "Private chat" instead of its title.'
+        ? 'This chat is private. Discord does not show its title.'
         : 'This chat is not private. Discord shows its title.',
       isTextDisplayOnly: true,
     }

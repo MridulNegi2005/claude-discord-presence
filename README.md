@@ -29,7 +29,7 @@ The plugin shows one activity for the full Claude Code app, also when many chats
 
 ### Private chats
 
-Use the `/private` command to hide the title of a chat. The card then shows "Private chat". The timer, the tokens and the state stay on the card.
+Use the `/private` command to hide the title of a chat. The card then has no title line. The timer, the tokens and the state stay on the card.
 
 | Command | Effect |
 |---|---|

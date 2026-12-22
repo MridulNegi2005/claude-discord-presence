@@ -26,7 +26,6 @@ TOKENS_EVERY = 30
 SAVE_EVERY = 15
 MAX_TICK = 30  # A longer gap between two polls means the computer slept.
 EXIT_AFTER = 180
-PRIVATE_TITLE = "Private chat"
 
 STATES = {
     "thinking": "Thinking",
@@ -444,12 +443,12 @@ def compact(n):
 
 # --- main ------------------------------------------------------------------
 
-def build_activity(session, title, tokens, image_base, started):
+def build_activity(session, title, tokens, image_base, started, hide_title=False):
     name = session.get("state") if session.get("state") in STATES else "idle"
     details = (title or "Untitled chat")[:128]
     if len(details) < 2:
         details = f"{details}  "
-    return {
+    activity = {
         "details": details,
         "state": f"{compact(tokens)} tokens today · {STATES[name]}"[:128],
         "timestamps": {"start": started},
@@ -460,6 +459,9 @@ def build_activity(session, title, tokens, image_base, started):
             "small_text": STATES[name],
         },
     }
+    if hide_title:
+        del activity["details"]
+    return activity
 
 
 def own(client_id, run_dir, projects_dir, image_base, chats):
@@ -506,8 +508,9 @@ def own(client_id, run_dir, projects_dir, image_base, chats):
                 viewed = [s for s in sessions if s.get("isViewed")]
                 active = max(viewed or sessions, key=lambda s: number(s.get("lastActive")))
                 chat = active.get("sessionId")
-                title = PRIVATE_TITLE if is_private(run_dir, chat) else titles.get(chat)
-                activity = build_activity(active, title, total, image_base, today.start())
+                hide = is_private(run_dir, chat)
+                title = None if hide else titles.get(chat)
+                activity = build_activity(active, title, total, image_base, today.start(), hide)
             if activity != sent and time.monotonic() - last_send >= MIN_SEND_GAP:
                 try:
                     set_activity(pipe, activity)

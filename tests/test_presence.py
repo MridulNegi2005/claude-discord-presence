@@ -146,6 +146,13 @@ class DataTest(Base):
                 f.write(text)
             self.assertEqual(p.is_private(self.dir, "a"), hidden)
 
+    def test_private_card_has_no_title_line(self):
+        shown = p.build_activity({"state": "idle"}, "Secret", 5, "x", 1)
+        hidden = p.build_activity({"state": "idle"}, None, 5, "x", 1, hide_title=True)
+        self.assertEqual(shown["details"], "Secret")
+        self.assertNotIn("details", hidden)
+        self.assertEqual(hidden["state"], shown["state"])
+
     def test_title_reads_only_new_lines(self):
         os.mkdir(self.path("proj"))
         file = self.path("proj", "a.jsonl")
