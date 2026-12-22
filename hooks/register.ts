@@ -7,31 +7,56 @@ const DEFAULT_CLIENT_ID = '1557991133559128104'
 const DEFAULT_IMAGE_BASE = 'https://raw.githubusercontent.com/MridulNegi2005/claude-discord-presence/main/assets'
 const APP_ID = /^\d{17,20}$/
 const ASKS_PERSON = new Set(['AskUserQuestion'])
+const MAIN = 'main'
+
+type Call = { id: string; tool: string; loop: string; phase: 'pending' | 'asking' | 'running' }
 
 let runDir = ''
 let beat = {
   sessionId: '',
   state: 'idle' as PresenceState,
-  startedAt: 0,
   lastActive: 0,
   heartbeat: 0,
   isViewed: false,
   closed: false,
 }
-let isTurnRunning = false
-let toolsInFlight = 0
+// The main chat and each agent are loops of their own; the state comes from all of them.
+const runningLoops = new Set<string>()
+const calls = new Set<Call>()
+let lastWrite: Promise<void> = Promise.resolve()
 
-async function writeBeat($: EngineInterface) {
-  if (!runDir) return
+function writeBeat($: EngineInterface) {
+  if (!runDir) return lastWrite
   beat.heartbeat = Date.now()
-  await $.fs.write(`${runDir}/${beat.sessionId}.json`, JSON.stringify(beat))
+  const path = `${runDir}/${beat.sessionId}.json`
+  const text = JSON.stringify(beat)
+  // One after the other, so an older state never lands on top of a newer one.
+  lastWrite = lastWrite.then(() => $.fs.write(path, text)).then(
+    () => undefined,
+    err => $.ui.log(`discord-presence: ${String(err)}`, { to: 'debug' }),
+  )
+  return lastWrite
 }
 
-async function setState($: EngineInterface, state: PresenceState) {
+function currentState(): PresenceState {
+  const all = [...calls]
+  if (all.some(c => c.phase === 'asking')) return 'waiting'
+  if (all.length > 0) return 'tools'
+  return runningLoops.size > 0 ? 'thinking' : 'idle'
+}
+
+async function refreshState($: EngineInterface) {
+  const state = currentState()
   if (state === beat.state) return
   beat.state = state
   beat.lastActive = Date.now()
   await writeBeat($)
+}
+
+const privateFile = () => `${runDir}/private/${beat.sessionId}`
+
+async function isPrivate($: EngineInterface) {
+  return (await $.fs.exists(privateFile())) && (await $.fs.read(privateFile())).trim() !== 'off'
 }
 
 async function configDir($: EngineInterface) {
@@ -75,15 +100,20 @@ export const register: Register = (on, options) => {
     beat = {
       sessionId: await $.session.id(),
       state: 'idle',
-      startedAt: (await $.session.usage()).startedAt,
       lastActive: Date.now(),
       heartbeat: 0,
       isViewed: (await $.session.surfaces()).length > 0,
       closed: false,
     }
-    isTurnRunning = false
-    toolsInFlight = 0
+    runningLoops.clear()
+    calls.clear()
     await writeBeat($)
+    await $.command.register({
+      name: 'private',
+      description: 'Hide or show the title of this chat on Discord',
+      argumentHint: '[on|off]',
+      immediate: true,
+    })
     $.clock.every(60_000, () => void writeBeat($))
     void runHelper($, clientId, imageBase, `${dir}/projects`)
 
@@ -106,36 +136,67 @@ export const register: Register = (on, options) => {
     return result
   })
 
+  on('command.run', { command: 'private' }, async ($, e) => {
+    const arg = e.args.trim().toLowerCase()
+    if (!runDir) return { text: 'Discord presence is off.', isTextDisplayOnly: true }
+    if (!['', 'on', 'off'].includes(arg)) return { text: 'Use /private on or /private off.', isTextDisplayOnly: true }
+
+    const hide = arg === '' ? !(await isPrivate($)) : arg === 'on'
+    await $.fs.write(privateFile(), hide ? 'on' : 'off')
+    return {
+      text: hide
+        ? 'This chat is private. Discord shows "Private chat" instead of its title.'
+        : 'This chat is not private. Discord shows its title.',
+      isTextDisplayOnly: true,
+    }
+  })
+
   on('turn.start', async ($, e, next) => {
-    isTurnRunning = true
-    beat.lastActive = Date.now()
-    await setState($, 'thinking')
-    await writeBeat($)
+    runningLoops.add(e.agentId ?? MAIN)
+    if (e.agentId === undefined) beat.lastActive = Date.now()
+    await refreshState($)
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
-    toolsInFlight += 1
-    await setState($, ASKS_PERSON.has(e.tool) ? 'waiting' : 'tools')
+    const call: Call = {
+      id: e.tool_use_id,
+      tool: e.tool,
+      loop: e.agentId ?? MAIN,
+      phase: ASKS_PERSON.has(e.tool) ? 'asking' : 'pending',
+    }
+    calls.add(call)
+    await refreshState($)
     try {
       return await next(e)
     } finally {
-      toolsInFlight = Math.max(0, toolsInFlight - 1)
-      if (toolsInFlight === 0 && isTurnRunning) await setState($, 'thinking')
+      calls.delete(call)
+      await refreshState($)
     }
   }).catch(($, e, next) => next(e))
 
   on('classic.PermissionRequest', async ($, e, next) => {
-    await setState($, 'waiting')
+    const loop = e.agent_id ?? MAIN
+    const asked = [...calls].find(c => c.phase === 'pending' && c.tool === e.tool_name && c.loop === loop)
+    if (asked) asked.phase = 'asking'
+    await refreshState($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Runs once the person has approved the call, so "waiting" ends here.
+  on('tool.run', async ($, e, next) => {
+    const call = [...calls].find(c => c.id === e.tool_use_id)
+    // A question to the person is still open while its tool runs.
+    if (call && !ASKS_PERSON.has(call.tool)) call.phase = 'running'
+    await refreshState($)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      isTurnRunning = false
-      toolsInFlight = 0
-      await setState($, 'idle')
-    }
+    const loop = e.agentId ?? MAIN
+    runningLoops.delete(loop)
+    for (const call of calls) if (call.loop === loop) calls.delete(call)
+    await refreshState($)
     return next(e)
   })
 
