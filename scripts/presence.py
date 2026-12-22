@@ -3,9 +3,10 @@
 Every session runs a copy of this script; a file lock lets one copy own the
 Discord connection while the others wait to take over. The owner reads the
 small heartbeat files the sessions write, shows the most recently active chat,
-and totals today's tokens from the local transcripts. Standard library only.
+and totals today's tokens and app time. Standard library only.
 """
 
+import ctypes
 import glob
 import json
 import os
@@ -22,6 +23,10 @@ MIN_SEND_GAP = 4  # Discord allows 5 activity updates per 20 seconds.
 RETRY_SECONDS = 15
 STALE_SECONDS = 150
 TOKENS_EVERY = 30
+SAVE_EVERY = 15
+MAX_TICK = 30  # A longer gap between two polls means the computer slept.
+EXIT_AFTER = 180
+PRIVATE_TITLE = "Private chat"
 
 STATES = {
     "thinking": "Thinking",
@@ -133,25 +138,61 @@ def set_activity(pipe, activity):
 
 # --- sessions --------------------------------------------------------------
 
-def live_sessions(run_dir):
-    now = time.time() * 1000
-    sessions = []
-    for path in glob.glob(os.path.join(run_dir, "*.json")):
-        try:
-            with open(path, encoding="utf-8") as f:
-                s = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(s, dict):
-            continue
-        if s.get("closed") or now - float(s.get("heartbeat", 0)) > STALE_SECONDS * 1000:
+def number(value):
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+class Sessions:
+    """The chats that are open now, read from their heartbeat files."""
+
+    def __init__(self, run_dir):
+        self.run_dir = run_dir
+        self.last_good = {}
+        self.last_poll = self.last_seen = time.time()
+        self.trust_until = 0.0
+
+    def poll(self):
+        now = time.time()
+        # After sleep every heartbeat looks old, so give the chats time to write a new one.
+        if now - self.last_poll > MAX_TICK:
+            self.trust_until = now + STALE_SECONDS
+            self.last_seen = now
+        self.last_poll = now
+
+        good = {}
+        for path in glob.glob(os.path.join(self.run_dir, "*.json")):
             try:
-                os.remove(path)
-            except OSError:
-                pass
-            continue
-        sessions.append(s)
-    return sessions
+                with open(path, encoding="utf-8") as f:
+                    s = json.load(f)
+            except (OSError, ValueError):
+                s = self.last_good.get(path)  # caught in the middle of a write
+            if not isinstance(s, dict):
+                continue
+            is_stale = now - number(s.get("heartbeat")) / 1000 > STALE_SECONDS
+            if s.get("closed") or (is_stale and now >= self.trust_until):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            good[path] = s
+        self.last_good = good
+        if good:
+            self.last_seen = now
+        return list(good.values())
+
+    def are_gone(self):
+        return time.time() - self.last_seen > EXIT_AFTER
+
+
+def is_private(run_dir, session_id):
+    try:
+        with open(os.path.join(run_dir, "private", str(session_id)), encoding="utf-8") as f:
+            return f.read().strip() != "off"
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True  # When in doubt, do not show the title.
 
 
 class Titles:
@@ -166,30 +207,160 @@ class Titles:
         if not paths:
             return None
         path = paths[0]
+        offset, custom, ai = self.cache.get(path, (0, None, None))
         try:
-            mtime = os.path.getmtime(path)
+            size = os.path.getsize(path)
+            if size < offset:
+                offset, custom, ai = 0, None, None
+            if size > offset:
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    for line in f:
+                        if not line.endswith(b"\n"):
+                            break
+                        offset += len(line)
+                        if b'"custom-title"' not in line and b'"ai-title"' not in line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get("type") == "custom-title" and isinstance(row.get("customTitle"), str):
+                            custom = row["customTitle"]
+                        elif row.get("type") == "ai-title" and isinstance(row.get("aiTitle"), str):
+                            ai = row["aiTitle"]
         except OSError:
+            pass
+        self.cache[path] = (offset, custom, ai)
+        return custom or ai
+
+
+# --- time today ------------------------------------------------------------
+
+def awake_clock():
+    """Seconds since boot without the time the computer slept."""
+    if sys.platform == "win32":
+        ticks = ctypes.c_ulonglong()
+        ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks))
+        return ticks.value / 1e7
+    return time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+
+
+def app_started_at():
+    """When the Claude app that runs this helper opened, or None if unknown."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD), ("priority", w.LONG),
+                    ("flags", w.DWORD), ("exe", w.WCHAR * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = k.OpenProcess.restype = w.HANDLE
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    k.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4
+    k.CloseHandle.argtypes = [w.HANDLE]
+
+    def created(pid):
+        handle = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
             return None
-        hit = self.cache.get(path)
-        if hit and hit[0] == mtime:
-            return hit[1]
-        custom = ai = None
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if '"custom-title"' in line or '"ai-title"' in line:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    if row.get("type") == "custom-title" and isinstance(row.get("customTitle"), str):
-                        custom = row["customTitle"]
-                    elif row.get("type") == "ai-title" and isinstance(row.get("aiTitle"), str):
-                        ai = row["aiTitle"]
-        title = custom or ai
-        self.cache[path] = (mtime, title)
-        return title
+        times = [w.FILETIME() for _ in range(4)]
+        ok = k.GetProcessTimes(handle, *map(ctypes.byref, times))
+        k.CloseHandle(handle)
+        return ((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7 - 11644473600 if ok else None
+
+    procs = {}
+    snapshot = k.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    entry = Entry(size=ctypes.sizeof(Entry))
+    more = k.Process32FirstW(snapshot, ctypes.byref(entry))
+    while more:
+        procs[entry.pid] = (entry.parent, entry.exe.lower())
+        more = k.Process32NextW(snapshot, ctypes.byref(entry))
+    k.CloseHandle(snapshot)
+
+    pid, found, child_time = os.getpid(), None, time.time()
+    while pid in procs:
+        parent, exe = procs[pid]
+        at = created(pid)
+        if at is None or at > child_time:  # a reused process ID, not the real parent
+            break
+        if exe == "claude.exe":
+            found = at
+        elif found is not None:
+            break
+        pid, child_time = parent, at
+    return found
+
+
+class TodayTime:
+    """How long Claude was open today, over all chats and all restarts of the app."""
+
+    def __init__(self, path, app_start):
+        self.path = path
+        self.app_start = app_start
+        self.anchor = None
+        self.next_save = 0.0
+        self.wall, self.awake = time.time(), awake_clock()
+        self.day, self.total = self.today(), 0.0
+        self.resume()
+
+    def today(self):
+        return datetime.fromtimestamp(self.wall).date().isoformat()
+
+    def midnight(self):
+        return datetime.combine(datetime.fromtimestamp(self.wall).date(), datetime.min.time()).timestamp()
+
+    def resume(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if saved.get("day") == self.day:
+            self.total = number(saved.get("total"))
+        if self.app_start is None:
+            return
+        # The app can be open while no chat runs a helper. Count that time too,
+        # but only from this start of the app and only while the computer was awake.
+        gap = self.wall - max(number(saved.get("wall")), self.app_start, self.midnight())
+        awake = self.awake - number(saved.get("awake"))
+        self.total += max(0.0, min(gap, awake if awake >= 0 else self.awake))
+
+    def tick(self, is_open):
+        wall, awake = time.time(), awake_clock()
+        passed = awake - self.awake
+        self.wall, self.awake = wall, awake
+        if self.today() != self.day:
+            self.day, self.total, self.anchor = self.today(), 0.0, None
+            passed = min(passed, wall - self.midnight())
+        if is_open and 0 < passed <= MAX_TICK:
+            self.total += passed
+        if time.monotonic() >= self.next_save:
+            self.save()
+            self.next_save = time.monotonic() + SAVE_EVERY
+
+    def save(self):
+        temp = f"{self.path}.tmp"
+        try:
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump({"day": self.day, "total": self.total, "wall": self.wall, "awake": self.awake}, f)
+            os.replace(temp, self.path)
+        except OSError as err:
+            log(f"time today: {err}")
+
+    def start(self):
+        """The start time that makes Discord's timer read today's total."""
+        start = int(self.wall - self.total)
+        if self.anchor is None or abs(start - self.anchor) > 2:
+            self.anchor = start
+        return self.anchor
 
 
 # --- tokens today ----------------------------------------------------------
@@ -197,7 +368,8 @@ class Titles:
 class TodayTokens:
     """Totals every response since local midnight, reading each transcript once."""
 
-    FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    # Cache reads are left out: each request reads the full chat again, which hides the real use.
+    FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens")
 
     def __init__(self, projects_dir):
         self.projects_dir = projects_dir
@@ -272,14 +444,15 @@ def compact(n):
 
 # --- main ------------------------------------------------------------------
 
-def build_activity(session, title, tokens, image_base):
+def build_activity(session, title, tokens, image_base, started):
     name = session.get("state") if session.get("state") in STATES else "idle"
     details = (title or "Untitled chat")[:128]
     if len(details) < 2:
         details = f"{details}  "
-    activity = {
+    return {
         "details": details,
         "state": f"{compact(tokens)} tokens today · {STATES[name]}"[:128],
+        "timestamps": {"start": started},
         "assets": {
             "large_image": f"{image_base}/large.png",
             "large_text": "Claude Code",
@@ -287,14 +460,11 @@ def build_activity(session, title, tokens, image_base):
             "small_text": STATES[name],
         },
     }
-    started = session.get("startedAt")
-    if isinstance(started, (int, float)) and started > 0:
-        activity["timestamps"] = {"start": int(started // 1000)}
-    return activity
 
 
-def own(client_id, run_dir, projects_dir, image_base):
+def own(client_id, run_dir, projects_dir, image_base, chats):
     pipe = Pipe()
+    today = TodayTime(os.path.join(run_dir, "time-today"), app_started_at())
     titles = Titles(projects_dir)
     tokens = TodayTokens(projects_dir)
     connected = False
@@ -312,13 +482,9 @@ def own(client_id, run_dir, projects_dir, image_base):
                 log(f"token scan: {err}")
             next_tokens = time.monotonic() + TOKENS_EVERY
 
-        sessions = live_sessions(run_dir)
-        if not sessions:
-            if connected:
-                try:
-                    set_activity(pipe, None)
-                except (OSError, RuntimeError, ValueError, struct.error):
-                    pass
+        sessions = chats.poll()
+        today.tick(is_open=bool(sessions))
+        if chats.are_gone():
             pipe.close()
             log("no live sessions")
             return
@@ -334,10 +500,14 @@ def own(client_id, run_dir, projects_dir, image_base):
                 next_try = time.monotonic() + RETRY_SECONDS
                 log(f"waiting: {err}")
 
-        if connected and sessions:
-            viewed = [s for s in sessions if s.get("isViewed")]
-            active = max(viewed or sessions, key=lambda s: float(s.get("lastActive", 0)))
-            activity = build_activity(active, titles.get(active.get("sessionId")), total, image_base)
+        if connected:
+            activity = None
+            if sessions:
+                viewed = [s for s in sessions if s.get("isViewed")]
+                active = max(viewed or sessions, key=lambda s: number(s.get("lastActive")))
+                chat = active.get("sessionId")
+                title = PRIVATE_TITLE if is_private(run_dir, chat) else titles.get(chat)
+                activity = build_activity(active, title, total, image_base, today.start())
             if activity != sent and time.monotonic() - last_send >= MIN_SEND_GAP:
                 try:
                     set_activity(pipe, activity)
@@ -355,16 +525,18 @@ def main():
     client_id, run_dir, projects_dir, image_base = sys.argv[1:5]
     image_base = image_base.rstrip("/")
     os.makedirs(run_dir, exist_ok=True)
+    chats = Sessions(run_dir)
     while True:
         lock = try_lock(os.path.join(run_dir, "helper.lock"))
         if lock:
             log("owner")
             try:
-                own(client_id, run_dir, projects_dir, image_base)
+                own(client_id, run_dir, projects_dir, image_base, chats)
             finally:
                 lock.close()
             return
-        if not live_sessions(run_dir):
+        chats.poll()
+        if chats.are_gone():
             return
         time.sleep(5)
 
