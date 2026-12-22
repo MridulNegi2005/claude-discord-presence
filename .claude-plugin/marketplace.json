@@ -6,7 +6,7 @@
     {
       "name": "discord-presence",
       "source": "./",
-      "description": "Shows the active Claude Code chat, its time, today's tokens and Claude's state as your Discord activity."
+      "description": "Shows the active Claude Code chat, today's time and tokens and Claude's state as your Discord activity."
     }
   ]
 }

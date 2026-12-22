@@ -1,7 +1,7 @@
 {
   "name": "discord-presence",
-  "version": "0.1.0",
-  "description": "Shows Claude Code as one Discord activity for the whole app: the active chat title, time in that chat, tokens used today and what Claude is doing. Plugin only, needs Python 3.",
+  "version": "0.2.0",
+  "description": "Shows Claude Code as one Discord activity for the whole app: the active chat title, time in Claude today, tokens used today and what Claude is doing. Plugin only, needs Python 3.",
   "author": { "name": "Mridul Negi", "url": "https://github.com/MridulNegi2005" },
   "repository": "https://github.com/MridulNegi2005/claude-discord-presence",
   "license": "MIT",
